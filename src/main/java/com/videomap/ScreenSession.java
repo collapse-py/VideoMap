@@ -57,6 +57,7 @@ public final class ScreenSession {
     private final int[] sourceY;
     private final byte[] ditherMap;
     private final Vec3 center;
+    private final int baseMapId;
 
     private int framesPlayed;
     private boolean closed;
@@ -191,6 +192,8 @@ public final class ScreenSession {
 
                 ItemStack mapStack = MapItem.create(world, bx, bz, (byte) 0, true, false);
                 MapId id = mapStack.get(DataComponents.MAP_ID);
+                // 清空地圖上的玩家標記（那些密集黑點），避免遮蓋畫面。
+                clearMapDecorations(id);
 
                 // Glow frames render their map at full brightness (15728850)
                 // instead of being darkened by world light.
@@ -211,6 +214,8 @@ public final class ScreenSession {
 
         BlockPos middle = tiles[tiles.length / 2].frame.blockPosition();
         this.center = new Vec3(middle.getX(), middle.getY(), middle.getZ());
+        // 地圖 id 是依建立順序遞增配置的，所以 tiles[0] 的 id 可當作全彩取樣的基準。
+        this.baseMapId = tiles[0].id.id();
         this.decoder = new VideoDecoder(resolveFfmpeg(config), source, config.fps, config.loop);
     }
 
@@ -287,22 +292,51 @@ public final class ScreenSession {
         }
 
         // 封包必須在主執行緒傳送（Minecraft 執行緒模型）。
-        // 每幀完整更新所有地圖（避免撕裂），只跳過與上一幀完全相同的區塊。
-        // 降低 fps 可控制每秒封包總量，避免塞爆連線。
-        for (Tile tile : tiles) {
-            if (tile.hasPrev && java.util.Arrays.equals(tile.colors, tile.prevColors)) {
-                continue;
+        // 分流：
+        //  - 有裝 VideoMap 客戶端的玩家：只收全彩畫面 payload（自己重建地圖資料與紋理），
+        //    不再收 64 色地圖封包 → 大幅降低頻寬（510×16KB → 1 張畫面）。
+        //  - 沒裝的玩家：只收標準 64 色地圖封包（vanilla 相容）。
+        List<ServerPlayer> nearby = new java.util.ArrayList<>();
+        for (ServerPlayer player : world.players()) {
+            if (player.position().distanceTo(center) <= 128.0) {
+                nearby.add(player);
             }
-            ClientboundMapItemDataPacket packet = new ClientboundMapItemDataPacket(
-                    tile.id, (byte) 0, true, List.of(),
-                    new MapItemSavedData.MapPatch(0, 0, TILE, TILE, tile.colors));
-            for (ServerPlayer player : world.players()) {
-                if (player.position().distanceTo(center) <= 128.0) {
+        }
+        List<ServerPlayer> fullColorPlayers = new java.util.ArrayList<>();
+        List<ServerPlayer> vanillaPlayers = new java.util.ArrayList<>();
+        for (ServerPlayer player : nearby) {
+            if (VideoMapNetwork.canSendFullColor(player)) {
+                fullColorPlayers.add(player);
+            } else {
+                vanillaPlayers.add(player);
+            }
+        }
+
+        if (!vanillaPlayers.isEmpty()) {
+            for (Tile tile : tiles) {
+                if (tile.hasPrev && java.util.Arrays.equals(tile.colors, tile.prevColors)) {
+                    continue;
+                }
+                ClientboundMapItemDataPacket packet = new ClientboundMapItemDataPacket(
+                        tile.id, (byte) 0, true, List.of(),
+                        new MapItemSavedData.MapPatch(0, 0, TILE, TILE, tile.colors));
+                for (ServerPlayer player : vanillaPlayers) {
                     player.connection.send(packet);
                 }
+                System.arraycopy(tile.colors, 0, tile.prevColors, 0, TILE * TILE);
+                tile.hasPrev = true;
             }
-            System.arraycopy(tile.colors, 0, tile.prevColors, 0, TILE * TILE);
-            tile.hasPrev = true;
+        }
+
+        // 全彩畫面：每幀一份 960x540 RGB，送給有裝 mod 的玩家。
+        if (!fullColorPlayers.isEmpty()) {
+            // 複製一份 frame，因為 decoder.release 後緩衝區會被重用。
+            FullFramePayload payload = new FullFramePayload(
+                    baseMapId, config.columns, config.rows,
+                    VideoDecoder.WIDTH, VideoDecoder.HEIGHT, frame.clone());
+            for (ServerPlayer player : fullColorPlayers) {
+                VideoMapNetwork.sendFullFrame(player, payload);
+            }
         }
 
         decoder.release(frame);
@@ -315,9 +349,39 @@ public final class ScreenSession {
         }
     }
 
+    /** 清空地圖的玩家標記（跨版本用 reflection）。 */
+    private void clearMapDecorations(MapId id) {
+        try {
+            // 各版本取得 MapState 的方法不同：getMapData(MapId) 或 getMapData(int)
+            Object state = null;
+            for (java.lang.reflect.Method m : world.getClass().getMethods()) {
+                if (m.getName().equals("getMapData") && m.getParameterCount() == 1) {
+                    Class<?> pt = m.getParameterTypes()[0];
+                    if (pt.isInstance(id) || pt == int.class) {
+                        state = m.invoke(world, pt == int.class ? id.id() : id);
+                        break;
+                    }
+                }
+            }
+            if (state == null) {
+                return;
+            }
+            for (String method : new String[]{"replaceDecorations", "setDecorations"}) {
+                try {
+                    java.lang.reflect.Method m = state.getClass().getMethod(method, java.util.List.class);
+                    m.invoke(state, java.util.List.of());
+                    return;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     /** 單一地圖區塊的像素轉換（在 worker 執行緒執行）。 */
     private void processTile(Tile tile, byte[] frame) {
         double brightness = config.brightness;
+        double saturation = config.saturation;
         int minLum = (int) (config.minBrightness * 255.0);
         int dither = config.dither;
         byte[] colors = tile.colors;
@@ -334,10 +398,20 @@ public final class ScreenSession {
                 int lum = (77 * r + 150 * g + 29 * b) >> 8;
                 if (lum < minLum) {
                     r = g = b = 0;
-                } else if (brightness != 1.0) {
-                    r = clamp(r * brightness);
-                    g = clamp(g * brightness);
-                    b = clamp(b * brightness);
+                } else {
+                    // 飽和度可調（不加 gamma）。降低飽和度讓顏色集中在調色盤密集區，
+                    // 色階間隔更均勻，避免少數鮮色跳到很遠的調色盤色。
+                    if (saturation != 1.0) {
+                        int l = lum;
+                        r = clamp(l + (r - l) * saturation);
+                        g = clamp(l + (g - l) * saturation);
+                        b = clamp(l + (b - l) * saturation);
+                    }
+                    if (brightness != 1.0) {
+                        r = clamp(r * brightness);
+                        g = clamp(g * brightness);
+                        b = clamp(b * brightness);
+                    }
                 }
 
                 if (dither > 0 && lum > 10) {

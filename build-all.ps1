@@ -15,18 +15,23 @@ $entries = @(
 )
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$original = [System.IO.File]::ReadAllText((Join-Path $root "gradle.properties"))
+$propsPath = Join-Path $root "gradle.properties"
+$original = [System.IO.File]::ReadAllText($propsPath)
 $staging = Join-Path $root "build-all-staging"
+if (Test-Path $staging) {
+  Remove-Item $staging -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
 $failed = @()
-foreach ($e in $entries) {
-  $v = $e.v
-  $fab = $e.fab
-  Write-Host ""
-  Write-Host "===== Building for Minecraft $v (fabric $fab) =====" -ForegroundColor Cyan
+try {
+  foreach ($e in $entries) {
+    $v = $e.v
+    $fab = $e.fab
+    Write-Host ""
+    Write-Host "===== Building for Minecraft $v (fabric $fab) =====" -ForegroundColor Cyan
 
-  $props = @"
+    $props = @"
 minecraft_version=$v
 loader_version=0.20.1
 loom_version=1.19.7
@@ -38,24 +43,29 @@ archives_base_name=videomap
 
 org.gradle.jvmargs=-Xmx3G
 "@
-  [System.IO.File]::WriteAllText((Join-Path $root "gradle.properties"), $props, $utf8NoBom)
+    [System.IO.File]::WriteAllText($propsPath, $props, $utf8NoBom)
 
-  $log = "build-log-$v.txt"
-  & .\gradlew.bat clean build --no-daemon *> $log
-  if ($LASTEXITCODE -ne 0) {
-    Write-Host "[FAIL] $v - see $log" -ForegroundColor Red
-    $failed += $v
-    continue
+    $log = "build-log-$v.txt"
+    # gradlew 的 javac note 會輸出到 stderr，PS 5.1 在 Stop 模式下會誤判為錯誤
+    $ErrorActionPreference = "Continue"
+    & .\gradlew.bat clean build --no-daemon *> $log
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($code -ne 0) {
+      Write-Host "[FAIL] $v - see $log" -ForegroundColor Red
+      $failed += $v
+      continue
+    }
+
+    $jar = Join-Path $root "build/libs/videomap-1.0.0.jar"
+    $dest = Join-Path $staging "videomap-1.0.0-mc$v.jar"
+    Copy-Item $jar $dest -Force
+    Write-Host "[OK] $v -> $dest" -ForegroundColor Green
   }
-
-  $jar = Join-Path $root "build/libs/videomap-1.0.0.jar"
-  $dest = Join-Path $staging "videomap-1.0.0-mc$v.jar"
-  Copy-Item $jar $dest -Force
-  Write-Host "[OK] $v -> $dest" -ForegroundColor Green
+} finally {
+  # 還原 gradle.properties（即使中途失敗）
+  [System.IO.File]::WriteAllText($propsPath, $original, $utf8NoBom)
 }
-
-# 還原 gradle.properties
-[System.IO.File]::WriteAllText((Join-Path $root "gradle.properties"), $original, $utf8NoBom)
 
 # 最後一次過複製到 build/libs/all（避免 clean 刪除）
 $out = Join-Path $root "build/libs/all"
@@ -69,4 +79,5 @@ Write-Host "===== Done. Jars in $out =====" -ForegroundColor Cyan
 Get-ChildItem $out | Select-Object Name, Length
 if ($failed.Count -gt 0) {
   Write-Host "Failed versions: $($failed -join ', ')" -ForegroundColor Red
+  exit 1
 }

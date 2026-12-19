@@ -9,14 +9,21 @@
   ],
   "contact": {},
   "license": "MIT",
-  "environment": "server",
+  "environment": "*",
   "entrypoints": {
     "main": [
       "com.videomap.VideoMapMod"
+    ],
+    "client": [
+      "com.videomap.client.VideoMapClient"
     ]
   },
   "mixins": [
-    "videomap.mixins.json"
+    "videomap.mixins.json",
+    {
+      "config": "videomap.client.mixins.json",
+      "environment": "client"
+    }
   ],
   "depends": {
     "fabricloader": ">=0.20.1",

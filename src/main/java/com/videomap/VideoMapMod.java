@@ -27,6 +27,7 @@ public class VideoMapMod implements ModInitializer {
     @Override
     public void onInitialize() {
         ModConfig.load();
+        VideoMapNetwork.register();
 
         CommandRegistrationCallback.EVENT.register(this::registerCommands);
         ServerTickEvents.END_SERVER_TICK.register(ScreenManager::tick);

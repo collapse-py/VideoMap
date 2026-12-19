@@ -21,7 +21,7 @@ public final class ModConfig {
     public boolean loop = true;
     public boolean allowAllPlayers = true;
     public int maxScreens = 4;
-    public int maxFrames = 3600;
+    public int maxFrames = 0;
 
     // Map wall: 30 columns x 17 rows of 128x128 maps = 3840x2160 (4K).
     public int columns = 30;
@@ -30,6 +30,7 @@ public final class ModConfig {
     public boolean invisibleFrames = true;
     public boolean floatingFrames = true;
     public int dither = 12;
+    public double saturation = 0.8;
     public String ffmpeg = "";
 
     public static ModConfig get() {
@@ -75,6 +76,7 @@ public final class ModConfig {
         c.invisibleFrames = bool(props, "invisible-frames", c.invisibleFrames);
         c.floatingFrames = bool(props, "floating-frames", c.floatingFrames);
         c.dither = clampInt(intVal(props, "dither-strength", c.dither), 0, 128);
+        c.saturation = clampDbl(dbl(props, "saturation", c.saturation), 0.0, 3.0);
         c.ffmpeg = str(props, "ffmpeg", c.ffmpeg);
 
         instance = c;
