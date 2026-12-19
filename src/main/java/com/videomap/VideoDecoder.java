@@ -39,6 +39,14 @@ public final class VideoDecoder implements AutoCloseable {
         cmd.add("-loglevel");
         cmd.add("error");
         cmd.add("-nostdin");
+        // 用 CUDA 硬體解碼 4K HEVC，大幅降低 CPU 使用
+        // （避免 Minecraft 主執行緒被餓死）。不支援時自動回退 CPU。
+        cmd.add("-hwaccel");
+        cmd.add("cuda");
+        // 限制 ffmpeg 只會用 2 個執行緒解碼，避免 4K HEVC 吃光 CPU
+        // 讓 Minecraft 主執行緒被餓死（MSPT 200ms）。
+        cmd.add("-threads");
+        cmd.add("2");
         if (loop && !source.stillImage) {
             cmd.add("-stream_loop");
             cmd.add("-1");
@@ -51,6 +59,8 @@ public final class VideoDecoder implements AutoCloseable {
             cmd.add("-framerate");
             cmd.add(String.valueOf(fps));
         }
+        // 按真實幀率解碼，不要全速狂解（pipe 無節流會讓 ffmpeg 吃滿 CPU）。
+        cmd.add("-re");
         cmd.add("-i");
         cmd.add(source.input);
         cmd.add("-an");
@@ -64,7 +74,8 @@ public final class VideoDecoder implements AutoCloseable {
         cmd.add("pipe:1");
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+        // HEVC 解碼錯誤會瘋狂輸出塞爆 console；導到 DISCARD 避免拖慢伺服器。
+        pb.redirectError(ProcessBuilder.Redirect.DISCARD);
         this.process = pb.start();
         this.in = new DataInputStream(new BufferedInputStream(process.getInputStream(), 1 << 16));
         this.queue = new ArrayBlockingQueue<>(BUFFERS);

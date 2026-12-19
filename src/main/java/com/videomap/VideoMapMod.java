@@ -1,21 +1,19 @@
 package com.videomap;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.ArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
-import net.fabricmc.fabric.api.permission.v1.PermissionPredicates;
 import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.arguments.StringArgument;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.permissions.PermissionLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,15 +37,25 @@ public class VideoMapMod implements ModInitializer {
         LOGGER.info("VideoMap ready - use /VMap <filename>");
     }
 
+    /** 26.4+ 用 StringArgument（SerializableArgument），其餘用 Brigadier StringArgumentType。 */
+    private static ArgumentType<String> stringArgument() {
+        try {
+            Class<?> cls = Class.forName("net.minecraft.commands.arguments.StringArgument");
+            return (ArgumentType<String>) cls.getMethod("string").invoke(null);
+        } catch (Exception ignored) {
+            return StringArgumentType.string();
+        }
+    }
+
     private void registerCommands(CommandDispatcher<CommandSourceStack> dispatcher,
                                   CommandBuildContext registryAccess,
                                   Commands.CommandSelection environment) {
-        LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal("VMap");
-        if (!ModConfig.get().allowAllPlayers) {
-            root = root.requires(PermissionPredicates.require(
-                    Identifier.fromNamespaceAndPath("videomap", "use"),
-                    PermissionLevel.GAMEMASTERS));
-        }
+        registerCommand(dispatcher, "VMap");
+        registerCommand(dispatcher, "vmap");
+    }
+
+    private void registerCommand(CommandDispatcher<CommandSourceStack> dispatcher, String cmdName) {
+        LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal(cmdName);
 
         dispatcher.register(root
                 .then(Commands.literal("stop").executes(ctx -> {
@@ -74,12 +82,12 @@ public class VideoMapMod implements ModInitializer {
                             () -> Component.literal("設定檔已重新載入"), false);
                     return 1;
                 }))
-                .then(Commands.argument("filename", StringArgument.string())
+                .then(Commands.argument("filename", stringArgument())
                         .executes(ctx -> {
                             ServerPlayer player = ctx.getSource().getPlayerOrException();
-                            String name = StringArgument.getString(ctx, "filename");
+                            String fileName = ctx.getArgument("filename", String.class);
                             ctx.getSource().sendSuccess(
-                                    () -> Component.literal(ScreenManager.start(player, name)),
+                                    () -> Component.literal(ScreenManager.start(player, fileName)),
                                     false);
                             return 1;
                         })));

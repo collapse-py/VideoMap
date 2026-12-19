@@ -6,3 +6,12 @@ build/
 # 執行時期資料（世界、日誌、影片、快取）
 run/
 
+# 多版本打包暫存與日誌
+build-all-staging/
+build-log-*.txt
+
+# 伺服器執行資料（誤落在根目錄的）
+ops.json
+server.properties
+whitelist.json
+

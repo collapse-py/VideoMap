@@ -3,7 +3,7 @@
   "id": "videomap",
   "version": "${version}",
   "name": "VideoMap",
-  "description": "在玩家正前方用 30x17 張地圖 (128x128 像素/張) 拼出 3840x2160 (4K) 影片牆並播放。指令 /PR <檔名>。",
+  "description": "在玩家正前方用 30x17 張地圖 (128x128 像素/張) 拼出 3840x2160 (4K) 影片牆並播放。指令 /VMap <檔名>。",
   "authors": [
     "VideoMap"
   ],
@@ -20,7 +20,7 @@
   ],
   "depends": {
     "fabricloader": ">=0.20.1",
-    "minecraft": "~26.4",
+    "minecraft": ">=26.1",
     "java": ">=25",
     "fabric-api": "*"
   }

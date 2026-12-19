@@ -27,10 +27,23 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** One player's 30x17 map wall and its playback state. */
 public final class ScreenSession {
     private static final int TILE = 128;
+
+    /** Shared worker pool for parallel pixel conversion across all sessions. */
+    private static final int WORKERS_SIZE = Math.max(2, Math.min(8,
+            Runtime.getRuntime().availableProcessors()));
+    private static final ExecutorService WORKERS = Executors.newFixedThreadPool(
+            WORKERS_SIZE, r -> {
+                Thread t = new Thread(r, "videomap-worker");
+                t.setDaemon(true);
+                return t;
+            });
 
 
     private final UUID owner;
@@ -52,6 +65,8 @@ public final class ScreenSession {
         final MapId id;
         final ItemFrame frame;
         final byte[] colors = new byte[TILE * TILE];
+        final byte[] prevColors = new byte[TILE * TILE];
+        boolean hasPrev = false;
         final int srcX;
         final int srcY;
 
@@ -134,23 +149,28 @@ public final class ScreenSession {
         double centerY = Math.max(player.getEyeY(),
                 player.getY() + (config.rows - 1) / 2.0);
 
-        Block backing = Blocks.CONCRETE.pick(net.minecraft.world.item.DyeColor.BLACK);
+        // 背板只在 floating-frames=false 時用到；用 reflection 查 air/black_concrete
+        // 以相容 26.1~26.4.1 不同的 Blocks API。
+        Block backing = null;
         try {
             Identifier id = Identifier.tryParse(config.backingBlock);
-            Block parsed = null;
             if (id != null) {
-                var reference = BuiltInRegistries.BLOCK.get(id);
-                if (reference.isPresent()) {
-                    parsed = reference.get().value();
+                Object ref = BuiltInRegistries.BLOCK.get(id);
+                // 26.3+ 回傳 Optional<Holder.Reference>，26.1/26.2 可能直接回傳 Block
+                if (ref instanceof java.util.Optional<?> opt) {
+                    Object value = opt.orElse(null);
+                    if (value instanceof net.minecraft.core.Holder.Reference<?> holder) {
+                        backing = (Block) holder.value();
+                    } else if (value instanceof Block b) {
+                        backing = b;
+                    }
+                } else if (ref instanceof Block b) {
+                    backing = b;
                 }
             }
-            if (parsed != null) {
-                backing = parsed;
-            }
         } catch (Exception ignored) {
-            // Keep the default backing block for invalid identifiers.
         }
-        BlockState backingState = backing.defaultBlockState();
+        BlockState backingState = backing != null ? backing.defaultBlockState() : null;
 
         for (int row = 0; row < config.rows; row++) {
             for (int col = 0; col < config.columns; col++) {
@@ -236,52 +256,53 @@ public final class ScreenSession {
         }
         framesPlayed++;
 
-        double brightness = config.brightness;
-        int minLum = (int) (config.minBrightness * 255.0);
-        int dither = config.dither;
-
-        for (Tile tile : tiles) {
-            byte[] colors = tile.colors;
-            for (int y = 0; y < TILE; y++) {
-                int srcRow = sourceY[tile.srcY + y] * VideoDecoder.WIDTH;
-                int dst = y * TILE;
-                for (int x = 0; x < TILE; x++) {
-                    int srcIdx = srcRow + sourceX[tile.srcX + x];
-                    int p = srcIdx * 3;
-                    int r = frame[p] & 0xFF;
-                    int g = frame[p + 1] & 0xFF;
-                    int b = frame[p + 2] & 0xFF;
-
-                    // Integer luminance (0..255) avoids per-pixel double maths.
-                    int lum = (77 * r + 150 * g + 29 * b) >> 8;
-                    if (lum < minLum) {
-                        r = g = b = 0;
-                    } else if (brightness != 1.0) {
-                        r = clamp(r * brightness);
-                        g = clamp(g * brightness);
-                        b = clamp(b * brightness);
-                    }
-
-                    if (dither > 0 && lum > 10) {
-                        int amount = (int) (dither * Math.min(1.0, lum / 64.0));
-                        int d = ditherMap[srcIdx] * amount / 128;
-                        r = clamp(r + d);
-                        g = clamp(g + d);
-                        b = clamp(b + d);
-                    }
-
-                    colors[dst + x] = palette.lut[(r << 16) | (g << 8) | b];
-                }
+        // 多執行緒平行轉換 510 個地圖區塊的像素，降低主執行緒阻塞時間。
+        int threads = WORKERS_SIZE;
+        int chunk = (tiles.length + threads - 1) / threads;
+        CountDownLatch latch = new CountDownLatch(threads);
+        for (int t = 0; t < threads; t++) {
+            final int start = t * chunk;
+            final int end = Math.min(tiles.length, start + chunk);
+            if (start >= end) {
+                latch.countDown();
+                continue;
             }
+            WORKERS.submit(() -> {
+                try {
+                    for (int i = start; i < end; i++) {
+                        processTile(tiles[i], frame);
+                    }
+                } catch (Exception e) {
+                    VideoMapMod.LOGGER.warn("worker tile processing failed", e);
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
 
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+
+        // 封包必須在主執行緒傳送（Minecraft 執行緒模型）。
+        // 每幀完整更新所有地圖（避免撕裂），只跳過與上一幀完全相同的區塊。
+        // 降低 fps 可控制每秒封包總量，避免塞爆連線。
+        for (Tile tile : tiles) {
+            if (tile.hasPrev && java.util.Arrays.equals(tile.colors, tile.prevColors)) {
+                continue;
+            }
             ClientboundMapItemDataPacket packet = new ClientboundMapItemDataPacket(
                     tile.id, (byte) 0, true, List.of(),
-                    new MapItemSavedData.MapPatch(0, 0, TILE, TILE, colors));
+                    new MapItemSavedData.MapPatch(0, 0, TILE, TILE, tile.colors));
             for (ServerPlayer player : world.players()) {
                 if (player.position().distanceTo(center) <= 128.0) {
                     player.connection.send(packet);
                 }
             }
+            System.arraycopy(tile.colors, 0, tile.prevColors, 0, TILE * TILE);
+            tile.hasPrev = true;
         }
 
         decoder.release(frame);
@@ -291,6 +312,44 @@ public final class ScreenSession {
         } else if (decoder.hasEnded() && decoder.isQueueEmpty()) {
             // ffmpeg reached EOF with looping disabled: keep last frame shown.
             stop();
+        }
+    }
+
+    /** 單一地圖區塊的像素轉換（在 worker 執行緒執行）。 */
+    private void processTile(Tile tile, byte[] frame) {
+        double brightness = config.brightness;
+        int minLum = (int) (config.minBrightness * 255.0);
+        int dither = config.dither;
+        byte[] colors = tile.colors;
+        for (int y = 0; y < TILE; y++) {
+            int srcRow = sourceY[tile.srcY + y] * VideoDecoder.WIDTH;
+            int dst = y * TILE;
+            for (int x = 0; x < TILE; x++) {
+                int srcIdx = srcRow + sourceX[tile.srcX + x];
+                int p = srcIdx * 3;
+                int r = frame[p] & 0xFF;
+                int g = frame[p + 1] & 0xFF;
+                int b = frame[p + 2] & 0xFF;
+
+                int lum = (77 * r + 150 * g + 29 * b) >> 8;
+                if (lum < minLum) {
+                    r = g = b = 0;
+                } else if (brightness != 1.0) {
+                    r = clamp(r * brightness);
+                    g = clamp(g * brightness);
+                    b = clamp(b * brightness);
+                }
+
+                if (dither > 0 && lum > 10) {
+                    int amount = (int) (dither * Math.min(1.0, lum / 64.0));
+                    int d = ditherMap[srcIdx] * amount / 128;
+                    r = clamp(r + d);
+                    g = clamp(g + d);
+                    b = clamp(b + d);
+                }
+
+                colors[dst + x] = palette.lut[(r << 16) | (g << 8) | b];
+            }
         }
     }
 
